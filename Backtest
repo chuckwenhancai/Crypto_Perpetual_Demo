@@ -1,0 +1,149 @@
+import numpy as np
+import pandas as pd
+import math
+import os
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import math
+import time
+from matplotlib.ticker import PercentFormatter
+
+
+
+
+def plot_stock(metric, name_title, datetimes):
+    try:
+        os.remove(os.path.join(result_path, name_title + ".png"))
+    except FileNotFoundError:
+        print("No existing plot to remove.")
+
+    fig, ax = plt.subplots(figsize=(16, 9))
+    ax.plot(datetimes, metric, linewidth=1.2, label=name_title, color='black')
+
+    ax.set_xlabel('Time', fontsize=12)
+    fig.autofmt_xdate()  # rotate/format date labels nicely
+    ax.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
+
+    ax.set_ylabel('Aggregate Return', fontsize=12)
+    ax.set_title(f'{name_title}', fontsize=16)
+
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(result_path, f"{name_title}.png"), dpi=300, bbox_inches='tight')
+    # plt.show()
+
+
+
+def calculate_performance(equity, CANDLES_PER_YEAR):
+    equity = pd.to_numeric(equity, errors="coerce").dropna()
+    if len(equity) < 2 or not np.isfinite(equity.to_numpy()).all():
+        raise ValueError("An equity curve needs at least two finite numeric values.")
+    if equity.iloc[0] <= 0:
+        raise ValueError("An equity curve must start with positive capital.")
+
+    # Returns
+    returns = equity.pct_change().iloc[1:]
+    return_std = returns.std(ddof=1)
+
+    # APY
+    years = len(equity) / (365 * 24 * 60 / 5)
+    total_return = equity.iloc[-1] / equity.iloc[0]
+    APY = total_return ** (1 / years) - 1
+
+    if len(returns) < 2 or return_std == 0 or np.isnan(return_std):
+        annualized_sharpe = np.nan
+        annualized_volatility = 0.0
+    else:
+        annualized_sharpe = (returns.mean() / return_std * np.sqrt(CANDLES_PER_YEAR))
+        annualized_volatility = return_std * np.sqrt(CANDLES_PER_YEAR)
+
+    # Drawdown
+    running_peak = equity.cummax()
+    drawdown = equity / running_peak - 1
+    trough_time = drawdown.idxmin()
+
+    # Peak before trough
+    peak_time = equity.loc[:trough_time].idxmax() if not pd.isna(trough_time) else None
+
+    nonpositive = equity[equity <= 0]
+    first_nonpositive = nonpositive.index[0] if not nonpositive.empty else None
+
+    metrics = {"Start Cap": equity.iloc[0], "End Cap": equity.iloc[-1],
+               "Total Ret": equity.iloc[-1] / equity.iloc[0] - 1,
+               "APY": APY, "Annual Vol": annualized_volatility, "Annual Sharpe": annualized_sharpe,
+               "MDD": drawdown.min(), "MDD Peak": peak_time, "MDD Trough": trough_time,
+               "Min Eq": equity.min(), "Crossed Zero Eq": not nonpositive.empty,
+               "First Nonpositive Eq": first_nonpositive.isoformat() if first_nonpositive is not None else "",
+               "Obs": len(equity)}
+    return metrics, drawdown
+
+
+
+
+
+if __name__ == "__main__":
+    BASE_DIR = Path(os.environ.get('PROJECT_ROOT', Path(__file__).parent.absolute()))
+    folder = BASE_DIR.parent / 'result'
+    latest = max(folder.iterdir(), key=lambda f: f.stat().st_mtime)
+    result_path = str(latest)
+  
+    # Read 5-min snapshots
+    equity_curve_5_min_snap = pd.read_csv(os.path.join(result_path, 'equity_curve_merged.csv'), index_col='open_time', parse_dates=True)
+
+    # Slice if needed
+    # equity_curve_5_min_snap = equity_curve_5_min_snap.loc['2026-01-01 00:04:59.999000+00:00':'2027-01-01 23:59:59.999000+00:00']
+  
+    plot_name = 'Equity Agg Return'
+    performance_df_name = "performance_matrix.csv"
+
+    # Choose either 5-min or daily snapshots
+    # equity_curve = equity_curve_5_min_snap[(equity_curve_5_min_snap.index.hour == 0) & (equity_curve_5_min_snap.index.minute == 4) & (equity_curve_5_min_snap.index.second == 59)]
+    # equity_curve = equity_curve_5_min_snap
+    equity_curve_metric = equity_curve.values
+
+    # Daily aggregate return
+    if equity_curve_metric[0, 0] != 0:
+        equity_agg = (equity_curve_metric / equity_curve_metric[0] - 1)
+    else:
+        print("Warning: First equity value is zero. Using absolute values.")
+        equity_agg = equity_curve_metric
+
+    # Plot the daily aggregate return
+    plot_stock(equity_agg, plot_name, equity_curve.index)
+
+    # Daily snapshot analysis
+    CANDLES_PER_YEAR = 365 * 24 * 60 / 5
+    performance = {}
+    drawdown = pd.DataFrame(index=equity_curve.index)
+    try:
+        metrics, strategy_drawdown = calculate_performance(equity_curve['equity'], CANDLES_PER_YEAR)
+        performance['equity'] = metrics
+        drawdown['equity'] = strategy_drawdown
+        print('A')
+
+        if metrics["Crossed Zero Equity"]:
+            print(f"WARNING: {'equity'} equity crossed zero at "
+                  f"{metrics['First Nonpositive Equity']}. Results after that point "
+                  "assume unlimited credit because this backtest has no liquidation model.")
+    except Exception as e:
+        print(f"Error calculating performance: {e}")
+
+    if performance:
+        performance_frame = pd.DataFrame(performance)
+        performance_frame.index.name = "Metric"
+        pd.set_option('display.float_format', '{:.4f}'.format)
+        print(f"\nPerformance Metrics:\n{performance_frame}")
+        performance_frame.to_csv(os.path.join(result_path, performance_df_name), index=True)
+        print(f"\nPerformance metrics saved to {os.path.join(result_path, 'performance_matrix.csv')}")
+    else:
+        print("No performance metrics calculated.")
+
+
+
+
+
+
